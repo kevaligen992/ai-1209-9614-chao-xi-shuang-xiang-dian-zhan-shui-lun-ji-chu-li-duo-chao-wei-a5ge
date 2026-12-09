@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Sequence
 
+from tidal_turbine_revert.batch_admission.service import run_admission_perf_probe
 from tidal_turbine_revert.coordinator import TidalStationCoordinator
 from tidal_turbine_revert.http_api import create_http_server
 
@@ -35,6 +36,13 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("--items", type=int, default=400, help="Synthetic telemetry record count")
 
     sub.add_parser("fault-replay", help="Replay cavitation fault, version rollback, and shard retraction")
+
+    adm_demo = sub.add_parser(
+        "admission-demo",
+        help="Walk through empty-batch no-op, clean spring-tide admission, and jump-to-candidate split",
+    )
+    adm_bench = sub.add_parser("admission-bench", help="Run linear-time batch admission latency/memory probe")
+    adm_bench.add_argument("--items", type=int, default=20000, help="Telemetry record count")
 
     serve_parser = sub.add_parser("serve", help="Start standard-library ThreadingHTTPServer")
     serve_parser.add_argument("--host", default="0.0.0.0", help="Bind host")
@@ -80,6 +88,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = coordinator.run_bench(items=args.items)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["parity_ok"] else 1
+
+        if args.command == "admission-bench":
+            if args.items <= 0:
+                print(json.dumps({"error": "--items must be positive"}))
+                return 2
+            result = run_admission_perf_probe(item_count=args.items)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["decision"] in {"admitted", "partial"} else 1
+
+        if args.command == "admission-demo":
+            result = coordinator.run_admission_demo()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            expectations = result["expectations"]
+            ok = all(expectations.values())
+            return 0 if ok else 1
 
         if args.command == "fault-replay":
             result = coordinator.run_fault_replay()

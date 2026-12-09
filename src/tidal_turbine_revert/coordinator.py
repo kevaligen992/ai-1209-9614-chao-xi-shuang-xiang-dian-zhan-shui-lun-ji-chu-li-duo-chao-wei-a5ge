@@ -4,6 +4,12 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from tidal_turbine_revert.batch_admission.contracts import (
+    DECISION_EMPTY,
+    DECISION_DEFERRED,
+    AdmissionPolicy,
+)
+from tidal_turbine_revert.batch_admission.service import CandidateQueue, admit_batch
 from tidal_turbine_revert.cavitation_drift_gate.contracts import CavitationPolicy, VersionFenceState
 from tidal_turbine_revert.cavitation_drift_gate.service import (
     assess_drift_and_fence,
@@ -20,6 +26,7 @@ from tidal_turbine_revert.head_revert_probe.service import (
 )
 from tidal_turbine_revert.runner_power_sum.service import (
     accumulator_to_summary,
+    empty_accumulator,
     fold_masked_samples,
     fold_shards_tree,
 )
@@ -31,6 +38,7 @@ from tidal_turbine_revert.sluice_head_feed.service import (
     ingest_telemetry_batch,
     slice_by_tidal_phase,
 )
+from tidal_turbine_revert.tidal_wal_ledger.contracts import LedgerNotFoundError
 from tidal_turbine_revert.tidal_wal_ledger.service import TidalWalLedger
 
 
@@ -76,10 +84,88 @@ class TidalStationCoordinator:
             variance_floor=float(defaults.get("variance_floor", 1e-9)),
         )
         self._policy = CavitationPolicy(cavitation_limit=float(defaults.get("cavitation_index_limit", 0.72)))
+        self._admission_policy = AdmissionPolicy.from_defaults(defaults)
+        self._candidate_queue = CandidateQueue(max_items=self._admission_policy.max_candidate_items)
 
     @classmethod
     def from_defaults(cls, db_path: str | Path = ":memory:", config_path: str | Path | None = None) -> TidalStationCoordinator:
         return cls(TidalWalLedger(db_path), load_station_defaults(config_path))
+
+    @property
+    def candidate_queue(self) -> CandidateQueue:
+        """Bounded in-process 候补 (candidate) queue for unexplainable jumps."""
+        return self._candidate_queue
+
+    @property
+    def candidates(self) -> CandidateQueue:
+        """Alias for :attr:`candidate_queue`."""
+        return self._candidate_queue
+
+    def admit_batch(
+        self,
+        records: Iterable[TurbineTelemetryRecord | Mapping[str, Any]],
+        *,
+        shard_id: str = "",
+        idempotency_key: str = "",
+    ):
+        """Run batch admission triage against the active rule without committing."""
+        snap = self._ledger.get_active_snapshot()
+        return admit_batch(
+            records,
+            snap.active_rule,
+            self._admission_policy,
+            shard_id=shard_id,
+            idempotency_key=idempotency_key,
+        )
+
+    def list_candidates(self, *, limit: int = 100, status: str | None = "pending") -> dict[str, Any]:
+        """Snapshot the candidate queue (pending by default)."""
+        return self._candidate_queue.snapshot(limit=limit, status=status)
+
+    def review_candidates(self, action: str, candidate_ids: list[str] | None = None) -> dict[str, Any]:
+        """Review parked candidates: ``promote`` or ``discard``."""
+        if action == "promote":
+            promoted = self._candidate_queue.promote(candidate_ids)
+            return {
+                "action": "promote",
+                "changed": len(promoted),
+                "candidates": [item.to_dict() for item in promoted],
+                "queue": self._candidate_queue.counts(),
+            }
+        if action == "discard":
+            changed = self._candidate_queue.discard(candidate_ids)
+            return {"action": "discard", "changed": changed, "queue": self._candidate_queue.counts()}
+        raise ValueError(f"unsupported candidate review action: {action!r}")
+
+    def ingest_candidates(
+        self,
+        candidate_ids: list[str],
+        *,
+        shard_id: str,
+        idempotency_key: str,
+        expected_lock_rev: int | None = None,
+        cutoff_ts_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Re-submit reviewed candidate records through the existing entry.
+
+        Explicit operator review is an override: the parked records are admitted
+        directly so a human/downstream review loop can recover held tide energy.
+        """
+        items = self._candidate_queue.get_many(candidate_ids)
+        if not items:
+            raise LedgerNotFoundError(f"no candidates found for ids: {candidate_ids}")
+        records = [item.record for item in items]
+        result = self.ingest_and_step(
+            records,
+            shard_id=shard_id,
+            idempotency_key=idempotency_key,
+            expected_lock_rev=expected_lock_rev,
+            cutoff_ts_ms=cutoff_ts_ms,
+            force_admit=True,
+        )
+        if result.get("committed"):
+            self._candidate_queue.mark_status([item.candidate_id for item in items], "promoted")
+        return result
 
     def close(self) -> None:
         self._ledger.close()
@@ -97,6 +183,7 @@ class TidalStationCoordinator:
             "station_id": self._defaults.get("station_id", "TIDAL-BILATERAL-01"),
             "snapshot": snap.to_dict(),
             "fence": self._fence.to_dict(),
+            "candidate_queue": self._candidate_queue.counts(),
             "recent_events": self._ledger.list_audit_events(limit=10),
         }
 
@@ -133,12 +220,129 @@ class TidalStationCoordinator:
         cutoff_ts_ms: int | None = None,
         auto_rollback_on_drift: bool = False,
         fallback_rule_version: str | None = None,
+        force_admit: bool = False,
     ) -> dict[str, Any]:
         snap = self._ledger.get_active_snapshot()
         self._sync_fence()
         rev = snap.lock_rev if expected_lock_rev is None else expected_lock_rev
         intake = ingest_telemetry_batch(records, cutoff_ts_ms=cutoff_ts_ms)
-        attenuated, outlier_units = attenuate_cavitation_outliers(intake.accepted, snap.active_rule.cavitation_limit)
+
+        intake_counts = {
+            "accepted_count": intake.accepted_count(),
+            "future_quarantined_count": intake.quarantine_count(),
+            "malformed_rejected_count": intake.rejected_count(),
+        }
+        admission_report = None
+        admission_dict: dict[str, Any] | None = None
+        working_records: Iterable[TurbineTelemetryRecord] = intake.accepted
+
+        if not force_admit and self._admission_policy.enabled:
+            admission_report = admit_batch(
+                intake.accepted,
+                snap.active_rule,
+                self._admission_policy,
+                shard_id=shard_id,
+                idempotency_key=idempotency_key,
+            )
+            self._candidate_queue.add_many(admission_report.candidate_items)
+            admission_dict = admission_report.to_dict(
+                candidate_limit=self._admission_policy.report_candidate_limit
+            )
+            queue_snapshot = self._candidate_queue.snapshot(
+                limit=self._admission_policy.report_candidate_limit
+            )
+
+            # 空批（整片平潮 / 全空槽 / 全部低于工况门限）：不写出力、不步模型、
+            # 不提交分片、不推进 lock_rev，只留一条审计痕迹。
+            if admission_report.decision == DECISION_EMPTY:
+                self._ledger.log_admission_audit(
+                    "ADMISSION_EMPTY_BATCH",
+                    snap.active_rule.rule_version,
+                    snap.lock_rev,
+                    {
+                        "shard_id": shard_id,
+                        "idempotency_key": idempotency_key,
+                        "empty_kind": admission_report.empty_kind,
+                        "empty_reasons": admission_report.empty_reasons,
+                        "total_records": admission_report.total_records,
+                        "scan_elapsed_ms": admission_report.scan_elapsed_ms,
+                    },
+                )
+                empty_summary = accumulator_to_summary(
+                    empty_accumulator(snap.active_rule.rule_version),
+                    variance_floor=snap.active_rule.variance_floor,
+                )
+                return {
+                    "committed": False,
+                    "admitted": False,
+                    "deduplicated": False,
+                    "commit_id": None,
+                    "admission_decision": DECISION_EMPTY,
+                    "admission": admission_dict,
+                    "candidate_queue": queue_snapshot,
+                    "shard_id": shard_id,
+                    "lock_rev": snap.lock_rev,
+                    "skipped_reason": "empty_batch",
+                    **intake_counts,
+                    "admitted_active_count": 0,
+                    "candidate_count": 0,
+                    "attenuated_units": [],
+                    "summary": empty_summary.to_dict(),
+                    "steps": [],
+                    "drift_assessments": [],
+                    "model_state": snap.model_state.to_dict(),
+                }
+
+            # 整批有效读数都是解释不了的跳变、没有连贯核心：全部进候补，
+            # 当前版本不接收失真片段，避免后续潮段被带偏。
+            if admission_report.decision == DECISION_DEFERRED or not admission_report.is_committable:
+                self._ledger.log_admission_audit(
+                    "ADMISSION_DEFERRED",
+                    snap.active_rule.rule_version,
+                    snap.lock_rev,
+                    {
+                        "shard_id": shard_id,
+                        "idempotency_key": idempotency_key,
+                        "candidate_count": admission_report.candidate_count,
+                        "active_count": admission_report.active_count,
+                        "phase_scopes": [scope.to_dict() for scope in admission_report.phase_scopes],
+                        "scan_elapsed_ms": admission_report.scan_elapsed_ms,
+                    },
+                )
+                empty_summary = accumulator_to_summary(
+                    empty_accumulator(snap.active_rule.rule_version),
+                    variance_floor=snap.active_rule.variance_floor,
+                )
+                return {
+                    "committed": False,
+                    "admitted": False,
+                    "deduplicated": False,
+                    "commit_id": None,
+                    "admission_decision": DECISION_DEFERRED,
+                    "admission": admission_dict,
+                    "candidate_queue": queue_snapshot,
+                    "shard_id": shard_id,
+                    "lock_rev": snap.lock_rev,
+                    "skipped_reason": "unexplainable_jumps_only",
+                    **intake_counts,
+                    "admitted_active_count": 0,
+                    "candidate_count": admission_report.candidate_count,
+                    "attenuated_units": [],
+                    "summary": empty_summary.to_dict(),
+                    "steps": [],
+                    "drift_assessments": [],
+                    "model_state": snap.model_state.to_dict(),
+                }
+
+            # admitted / partial：只把划定的受理范围（连贯读数 + 被掩码行）送入
+            # 既有归约/步进/提交链路；跳变记录已在候补队列中。
+            working_records = admission_report.admitted_records
+        else:
+            queue_snapshot = self._candidate_queue.snapshot(
+                limit=self._admission_policy.report_candidate_limit
+            )
+
+        attenuated, outlier_units = attenuate_cavitation_outliers(working_records, snap.active_rule.cavitation_limit)
 
         phase_accs, step_reports, drift_assessments = [], [], []
         current_state = snap.model_state
@@ -177,10 +381,14 @@ class TidalStationCoordinator:
         return {
             "committed": True, "deduplicated": commit_out.deduplicated, "commit_id": commit_out.commit_id,
             "shard_id": commit_out.shard_id, "lock_rev": commit_out.lock_rev,
-            "accepted_count": intake.accepted_count(), "future_quarantined_count": intake.quarantine_count(),
-            "malformed_rejected_count": intake.rejected_count(), "attenuated_units": outlier_units,
+            **intake_counts, "attenuated_units": outlier_units,
             "summary": combined_summary.to_dict(), "steps": step_reports,
             "drift_assessments": drift_assessments, "model_state": commit_out.model_state.to_dict(),
+            "admission_decision": admission_report.decision if admission_report is not None else "bypassed",
+            "admission": admission_dict,
+            "candidate_queue": self._candidate_queue.counts() if admission_report is None else queue_snapshot,
+            "admitted_active_count": admission_report.admitted_active_count if admission_report is not None else combined_summary.active_count,
+            "candidate_count": admission_report.candidate_count if admission_report is not None else 0,
         }
 
     def retract_shard(self, shard_id: str, *, expected_lock_rev: int | None = None, reason: str = "late_retraction") -> dict[str, Any]:
@@ -233,3 +441,128 @@ class TidalStationCoordinator:
 
     def run_bench(self, items: int = 400) -> dict[str, Any]:
         return run_linear_bench_probe(items).to_dict()
+
+    def run_admission_demo(self) -> dict[str, Any]:
+        """End-to-end admission walkthrough: empty batch, clean spring tide, jump split."""
+        base_ts = 1733700000000
+
+        def _rec(
+            idx: int,
+            *,
+            phase: str = "ebb",
+            unit: str = "BULB-01",
+            head_net: float = 4.3,
+            gate: float = 70.0,
+            power: float | None = None,
+            cav: float = 0.25,
+            weight: float = 1.0,
+            status: str = "active",
+            hu: float | None = None,
+            hd: float | None = None,
+        ) -> TurbineTelemetryRecord:
+            upstream = head_net if hu is None else hu
+            downstream = 2.1 if hd is None else hd
+            if hu is None and hd is None:
+                upstream = downstream + head_net
+            return TurbineTelemetryRecord(
+                unit_id=unit,
+                ts_ms=base_ts + idx * 1000,
+                record_seq=idx,
+                shard_id=f"adm-{phase}-s1",
+                tidal_phase=phase,
+                head_upstream_m=round(upstream, 6),
+                head_downstream_m=round(downstream, 6),
+                blade_pitch_deg=14.0,
+                gate_opening_pct=gate,
+                runner_rpm=75.0,
+                power_mw=round(6.9 * head_net * (gate / 100.0), 6) if power is None else power,
+                cavitation_index=cav,
+                unit_weight=weight,
+                status=status,
+            )
+
+        # 1a) 整片平潮批次：全部 slack 平潮记录，必须空转。
+        flat_tide_batch = [
+            _rec(i, phase="slack", status="slack", head_net=0.15, gate=2.0, power=0.0, weight=1.0)
+            for i in range(6)
+        ]
+        flat_res = self.ingest_and_step(
+            flat_tide_batch, shard_id="adm-demo-flat-tide", idempotency_key="adm-demo-flat-k1",
+        )
+        # 1b) 全空槽批次：维护/padding 零权重哨兵（含极端水头/出力噪声），必须空转。
+        empty_tank_batch = [
+            _rec(100 + i, phase="ebb", status="padding", head_net=999.0, gate=0.0,
+                 power=500.0, weight=0.0, hu=999.0, hd=0.0)
+            for i in range(4)
+        ]
+        tank_res = self.ingest_and_step(
+            empty_tank_batch, shard_id="adm-demo-empty-tank", idempotency_key="adm-demo-tank-k1",
+        )
+        rev_after_empty = self._ledger.get_active_snapshot().lock_rev
+
+        # 2) 真实连续的大潮读数：水头平滑抬升、出力随水头/开度一致变化，准入当前版本。
+        big_tide = [
+            _rec(i, head_net=round(2.2 + i * 0.32, 4), gate=round(60.0 + i * 0.9, 3))
+            for i in range(24)
+        ]
+        big_res = self.ingest_and_step(
+            big_tide, shard_id="adm-demo-big-tide", idempotency_key="adm-demo-big-k1",
+        )
+        rev_after_big = self._ledger.get_active_snapshot().lock_rev
+
+        # 3) 同一连续潮段中混入一条解释不了的出力跳变：连贯核心入版，跳变进候补。
+        mixed = list(big_tide)
+        spike_idx = 10
+        clean_spike_ref = big_tide[spike_idx]
+        spike = _rec(
+            spike_idx,
+            head_net=clean_spike_ref.head_upstream_m - clean_spike_ref.head_downstream_m,
+            gate=clean_spike_ref.gate_opening_pct,
+            power=132.0,
+            cav=0.24,
+        )
+        mixed[spike_idx] = spike
+        mixed_res = self.ingest_and_step(
+            mixed, shard_id="adm-demo-mixed-jump", idempotency_key="adm-demo-mixed-k1",
+        )
+        rev_after_mixed = self._ledger.get_active_snapshot().lock_rev
+
+        def _brief(res: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "committed": res["committed"],
+                "admission_decision": res.get("admission_decision"),
+                "empty_kind": (res.get("admission") or {}).get("empty_kind"),
+                "lock_rev": res["lock_rev"],
+                "accepted_count": res["accepted_count"],
+                "admitted_active_count": res.get("admitted_active_count"),
+                "candidate_count": res.get("candidate_count"),
+                "skipped_reason": res.get("skipped_reason"),
+                "summary_power_mean": res["summary"].get("power_mean"),
+                "summary_active_count": res["summary"].get("active_count"),
+            }
+
+        return {
+            "station_id": self._defaults.get("station_id", "TIDAL-BILATERAL-01"),
+            "flat_tide_batch": _brief(flat_res),
+            "empty_tank_batch": _brief(tank_res),
+            "big_tide": _brief(big_res),
+            "mixed_jump": _brief(mixed_res),
+            "lock_rev_progression": {
+                "bootstrap": 1,
+                "after_empty_batches": rev_after_empty,
+                "after_big_tide": rev_after_big,
+                "after_mixed": rev_after_mixed,
+            },
+            "candidate_queue": self.list_candidates(limit=20),
+            "expectations": {
+                "empty_batches_did_not_advance_rev": rev_after_empty == 1,
+                "flat_tide_classified_empty": flat_res.get("admission_decision") == "empty",
+                "empty_tank_classified_empty": tank_res.get("admission_decision") == "empty",
+                "big_tide_committed": bool(big_res["committed"]),
+                "mixed_split_one_candidate": mixed_res.get("candidate_count") == 1,
+                "candidate_is_spike_ts": (
+                    mixed_res.get("admission", {}).get("candidates", [{}])[0].get("ts_ms")
+                    == base_ts + spike_idx * 1000
+                ),
+            },
+        }

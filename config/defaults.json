@@ -13,5 +13,16 @@
   "cavitation_index_limit": 0.72,
   "residual_drift_sigma": 3.25,
   "max_unit_weight": 12.0,
-  "causal_horizon_skew_ms": 0
+  "causal_horizon_skew_ms": 0,
+  "admission_enabled": true,
+  "admission_head_spike_abs_m": 3.5,
+  "admission_head_spike_rel": 0.65,
+  "admission_power_residual_abs_mw": 4.0,
+  "admission_power_residual_rel": 0.4,
+  "admission_power_spike_abs_mw": 5.0,
+  "admission_power_spike_rel": 0.45,
+  "admission_reference_window": 5,
+  "admission_cavitation_relieves_jump": true,
+  "admission_max_candidate_items": 100000,
+  "admission_report_candidate_limit": 100
 }

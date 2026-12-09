@@ -379,6 +379,23 @@ class TidalWalLedger:
                 quarantined_shards=tuple(sorted(quarantined_shards)), quarantined_checkpoints=quarantined_ckpts,
             )
 
+    def log_admission_audit(
+        self,
+        event_type: str,
+        rule_version: str,
+        lock_rev: int,
+        detail: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Record an admission decision (empty/deferred skip) without moving lock_rev.
+
+        Admission skips are audit-only: they never insert a shard commit, never
+        advance the optimistic lock revision and never write an empty output
+        checkpoint.
+        """
+        with self._immediate_tx():
+            self._insert_audit(event_type, rule_version, lock_rev, detail, _now_ms())
+        return {"event_type": event_type, "rule_version": rule_version, "lock_rev": lock_rev}
+
     def list_audit_events(self, limit: int = 50) -> list[dict[str, Any]]:
         """Retrieve recent WAL ledger audit trail events."""
         with self._lock:

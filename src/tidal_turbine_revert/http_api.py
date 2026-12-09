@@ -4,7 +4,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from tidal_turbine_revert.coordinator import TidalStationCoordinator
 from tidal_turbine_revert.sluice_head_feed.contracts import FeedValidationError
@@ -20,7 +20,10 @@ ROUTE_TABLE: tuple[tuple[str, str, str], ...] = (
     ("GET", "/routes", "Registered HTTP endpoint directory"),
     ("GET", "/api/v1/tidal/state", "Active calibration snapshot, fence, and recent audit trail"),
     ("POST", "/api/v1/tidal/rules", "Publish a new tide-table rule calibration version"),
-    ("POST", "/api/v1/tidal/ingest", "Ingest telemetry shard, reduce power features, and step model"),
+    ("POST", "/api/v1/tidal/ingest", "Ingest telemetry shard, admission-triage, reduce power features, and step model"),
+    ("GET", "/api/v1/tidal/candidates", "List parked unexplainable-jump candidates (候补队列)"),
+    ("POST", "/api/v1/tidal/candidates/review", "Promote or discard parked admission candidates"),
+    ("POST", "/api/v1/tidal/candidates/ingest", "Re-submit reviewed candidates through the ingest entry"),
     ("POST", "/api/v1/tidal/retract", "Retract a committed shard and recompute active summary"),
     ("POST", "/api/v1/tidal/rollback", "Roll back tide-table rule version and isolate stale state"),
 )
@@ -62,9 +65,22 @@ class TidalRouter:
         if verb == "GET" and path == "/api/v1/tidal/state":
             return HTTPStatus.OK, self._coordinator.get_state()
 
+        if verb == "GET" and path == "/api/v1/tidal/candidates":
+            query = parse_qs(urlparse(raw_path).query)
+            try:
+                limit = int(query.get("limit", ["100"])[0])
+            except (TypeError, ValueError):
+                return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": "limit must be an integer"}
+            status = query.get("status", ["pending"])[0]
+            if status in {"", "all"}:
+                status = None
+            return HTTPStatus.OK, self._coordinator.list_candidates(limit=limit, status=status)
+
         if verb == "POST" and path in {
             "/api/v1/tidal/rules",
             "/api/v1/tidal/ingest",
+            "/api/v1/tidal/candidates/review",
+            "/api/v1/tidal/candidates/ingest",
             "/api/v1/tidal/retract",
             "/api/v1/tidal/rollback",
         }:
@@ -80,6 +96,10 @@ class TidalRouter:
                     return HTTPStatus.OK, self._handle_publish_rule(payload)
                 if path == "/api/v1/tidal/ingest":
                     return HTTPStatus.OK, self._handle_ingest(payload)
+                if path == "/api/v1/tidal/candidates/review":
+                    return HTTPStatus.OK, self._handle_candidate_review(payload)
+                if path == "/api/v1/tidal/candidates/ingest":
+                    return HTTPStatus.OK, self._handle_candidate_ingest(payload)
                 if path == "/api/v1/tidal/retract":
                     return HTTPStatus.OK, self._handle_retract(payload)
                 return HTTPStatus.OK, self._handle_rollback(payload)
@@ -125,6 +145,37 @@ class TidalRouter:
             cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
             auto_rollback_on_drift=bool(payload.get("auto_rollback_on_drift", False)),
             fallback_rule_version=payload.get("fallback_rule_version"),
+            force_admit=bool(payload.get("force_admit", False)),
+        )
+
+    def _handle_candidate_review(self, payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action", "")).strip().lower()
+        if action not in {"promote", "discard"}:
+            raise ValueError("action must be 'promote' or 'discard'")
+        raw_ids = payload.get("candidate_ids")
+        candidate_ids = None
+        if raw_ids is not None:
+            if not isinstance(raw_ids, list) or not all(isinstance(cid, str) for cid in raw_ids):
+                raise ValueError("candidate_ids must be a list of strings")
+            candidate_ids = raw_ids
+        return self._coordinator.review_candidates(action, candidate_ids)
+
+    def _handle_candidate_ingest(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_ids = payload.get("candidate_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise ValueError("candidate_ids must be a non-empty list")
+        candidate_ids = [str(cid) for cid in raw_ids]
+        shard_id = str(payload["shard_id"]).strip()
+        idempotency_key = str(payload["idempotency_key"]).strip()
+        if not shard_id or not idempotency_key:
+            raise ValueError("shard_id and idempotency_key must be non-empty")
+        cutoff = payload.get("cutoff_ts_ms")
+        return self._coordinator.ingest_candidates(
+            candidate_ids,
+            shard_id=shard_id,
+            idempotency_key=idempotency_key,
+            expected_lock_rev=payload.get("expected_lock_rev"),
+            cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
         )
 
     def _handle_retract(self, payload: dict[str, Any]) -> dict[str, Any]:

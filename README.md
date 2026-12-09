@@ -17,6 +17,8 @@ PYTHONPATH=src pytest -q
 PYTHONPATH=src python3 -m tidal_turbine_revert.cli demo
 PYTHONPATH=src python3 -m tidal_turbine_revert.cli bench --items 400
 PYTHONPATH=src python3 -m tidal_turbine_revert.cli fault-replay
+PYTHONPATH=src python3 -m tidal_turbine_revert.cli admission-demo
+PYTHONPATH=src python3 -m tidal_turbine_revert.cli admission-bench --items 20000
 
 # 3. Start local stdlib HTTP API server
 PYTHONPATH=src python3 -m tidal_turbine_revert.cli serve --host 0.0.0.0 --port 8000
@@ -29,6 +31,7 @@ PYTHONPATH=src python3 -m tidal_turbine_revert.cli serve --host 0.0.0.0 --port 8
 - **跨潮位分片等价归约 (`runner_power_sum`)**：采用规范化键序排序与高精度十进制补偿累计，确保逐条、微批、全批、任意乱序及多潮位分片归并输出比特级一致。
 - **涨落潮双相效率步进 (`ebb_flood_stepper`)**：按涨潮/落潮分别维护效率回归权重与偏置，支持基于缩放范数裁剪的梯度更新、周期衰减及规则版本校验。
 - **空化漂移拦截与版本栅栏 (`cavitation_drift_gate`)**：识别水轮机空化突增与残差漂移异常机组，拦截失效或已回滚标定版本对应的陈旧累加状态。
+- **批次准入与候补队列 (`batch_admission`)**：在既有摄入入口对每批遥测做同相（ebb/flood）、同机组连续性 triage——整片平潮/全空槽/低于工况门限的空批直接判定 `empty`，不写出力、不步模型、不提交分片、不推进 `lock_rev`；真实连续的大潮读数按受理范围进入当前规则版本；与空化共现的跳变按“空化可解释”保留并交下游权重衰减；其余解释不了的孤立跳变/异常段逐记录进入有界线程安全候补队列 (`CandidateQueue`)，支持 `promote/discard` 与复核后重投。检测器为单遍线性 O(N)、仅保留定长邻域，20k 批扫描为数十毫秒级。
 - **SQLite WAL 标定台账与乐观锁回滚 (`tidal_wal_ledger`)**：基于 `PRAGMA journal_mode=WAL` 与 `BEGIN IMMEDIATE` 实现标定表版本管理、幂等分片提交、迟到分片撤回重算及跨模块版本回滚隔离。
 - **多相一致性与性能探针 (`head_revert_probe`)**：提供五态归约一致性校验、脏版本回滚隔离验证及线性复杂度压测探针。
 
@@ -55,10 +58,13 @@ PYTHONPATH=src python3 -m tidal_turbine_revert.cli serve --host 0.0.0.0 --port 8
 
 - `GET /healthz`：服务健康检查与活跃标定版本状态
 - `GET /routes`：导出全部已注册路由清单
-- `POST /api/v1/tidal/ingest`：提交潮位分片遥测并触发归约与效率更新（支持 `idempotency_key` 与 `expected_lock_rev`）
+- `POST /api/v1/tidal/ingest`：提交潮位分片遥测并触发准入 triage、归约与效率更新（支持 `idempotency_key` 与 `expected_lock_rev`；空批返回 `committed:false` 且不推进版本，跳变记录进入候补队列）
+- `GET /api/v1/tidal/candidates?limit=100&status=pending`：查询候补跳变记录（`status` 可选 `pending|promoted|discarded|all`）
+- `POST /api/v1/tidal/candidates/review`：`{"action":"promote|discard","candidate_ids":[...]}` 复核候补项
+- `POST /api/v1/tidal/candidates/ingest`：将已复核候补记录通过既有入口强制重投（`candidate_ids` + `shard_id` + `idempotency_key`）
 - `POST /api/v1/tidal/retract`：撤回迟到或异常潮位分片并重算对应版本检查点
 - `POST /api/v1/tidal/rollback`：在乐观锁保护下将标定表回滚至历史安全版本并隔离旧版残余状态
-- `GET /api/v1/tidal/state`：查询当前潮位标定版本、锁修订号与双向效率参数摘要
+- `GET /api/v1/tidal/state`：查询当前潮位标定版本、锁修订号、双向效率参数摘要与候补队列计数
 
 ## Optional Docker Compose Deployment
 
